@@ -33,6 +33,7 @@ import re
 import signal
 import sys
 import time
+import traceback
 from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
@@ -156,10 +157,46 @@ RATE_LIMIT_MAX_SEC = 900.0
 EMPTY_ABORT_AFTER_SEC = 20 * 60
 
 _stop = False
+_signal_flush_error: BaseException | None = None
 # Buffers for the in-flight session. The signal handler flushes these because
 # a cancelled Actions job only lives about a second after SIGTERM (run
 # 43321010401: always() upload started in 4ms and then orphan-killed python).
 _session: dict = {}
+
+
+def exception_location(exc: BaseException) -> str:
+    """Return file:line for the innermost frame, with no exception text."""
+    extracted = traceback.extract_tb(exc.__traceback__)
+    if not extracted:
+        return "unknown:0"
+    frame = extracted[-1]
+    return f"{Path(frame.filename).name}:{frame.lineno}"
+
+
+def report_uncaught(exc: BaseException) -> None:
+    """Public-log-safe failure line: class name and file:line only."""
+    print(
+        f"uncaught {type(exc).__name__} at {exception_location(exc)}",
+        file=sys.stderr,
+        flush=True,
+    )
+
+
+def install_safe_errors() -> None:
+    """Keep tracebacks, exception messages, and row values out of public logs."""
+
+    def _hook(exc_type, exc, tb) -> None:  # noqa: ANN001
+        if exc_type is SystemExit or issubclass(exc_type, SystemExit):
+            sys.__excepthook__(exc_type, exc, tb)
+            return
+        if exc is None:
+            exc = exc_type()
+        if getattr(exc, "__traceback__", None) is None and tb is not None:
+            exc = exc.with_traceback(tb)
+        report_uncaught(exc)
+        sys.exit(1)
+
+    sys.excepthook = _hook
 
 _SHARD_NAME_RE = re.compile(
     r"^ais_(?P<day>\d{4}-\d{2}-\d{2})(?:_(?P<token>.+))?\.parquet$"
@@ -228,16 +265,14 @@ def due_for_flush(
 
 
 def _handle_stop(signum, frame):  # noqa: ARG001
-    global _stop
+    global _stop, _signal_flush_error
     _stop = True
     print(f"received signal {signum}; flushing and exiting…", flush=True)
     try:
         _flush_session(force=True)
     except Exception as exc:
-        print(
-            f"[warn] flush on signal {signum} failed: {type(exc).__name__}",
-            flush=True,
-        )
+        _signal_flush_error = exc
+        report_uncaught(exc)
 
 
 def _flush_session(force: bool = False) -> int:
@@ -640,6 +675,10 @@ def collect(
         last_flush=started,
     )
     _stop = False
+    global _signal_flush_error
+    _signal_flush_error = None
+
+    persist_error: list[BaseException] = []
 
     def persist(count_just_hit: bool = False, force: bool = False) -> None:
         pending = sum(len(rows) for rows in buffers.values())
@@ -653,24 +692,28 @@ def collect(
             count_just_hit=count_just_hit,
         ):
             return
-        written = _flush_session(force=True)
-        if written and status_out is not None:
-            partial_status, partial_note = classify_collect_status(total, saw_rate_limit, abort_reason)
-            write_status(
-                status_out,
-                status=partial_status,
-                partial=True,
-                hours=hours,
-                messages=total,
-                kept=kept,
-                shard_id=shard,
-                out_dir=str(out_dir),
-                note=partial_note or "partial flush; run still in progress",
-                vessels_of_interest_only=True,
-                subscribe_filter="FiltersShipMMSI",
-                subscribe_mmsi_count=n_mmsi,
-                accepted_name_count=len(fleet.accepted_names),
-            )
+        try:
+            written = _flush_session(force=True)
+            if written and status_out is not None:
+                partial_status, partial_note = classify_collect_status(total, saw_rate_limit, abort_reason)
+                write_status(
+                    status_out,
+                    status=partial_status,
+                    partial=True,
+                    hours=hours,
+                    messages=total,
+                    kept=kept,
+                    shard_id=shard,
+                    out_dir=str(out_dir),
+                    note=partial_note or "partial flush; run still in progress",
+                    vessels_of_interest_only=True,
+                    subscribe_filter="FiltersShipMMSI",
+                    subscribe_mmsi_count=n_mmsi,
+                    accepted_name_count=len(fleet.accepted_names),
+                )
+        except Exception as exc:
+            persist_error.append(exc)
+            raise
 
     print(
         "Connecting aisstream vessels-of-interest only "
@@ -768,6 +811,8 @@ def collect(
                 if abort_reason:
                     break
         except Exception as exc:
+            if persist_error and persist_error[-1] is exc:
+                raise
             rate_limited = is_rate_limit_error(exc)
             if rate_limited:
                 saw_rate_limit = True
@@ -790,6 +835,8 @@ def collect(
 
     persist(force=True)
     _session.clear()
+    if _signal_flush_error is not None:
+        raise _signal_flush_error
     print(
         f"done messages={total} kept={kept} subscribe_mmsis={n_mmsi} shard={shard}",
         flush=True,
@@ -1126,4 +1173,11 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    install_safe_errors()
+    try:
+        main()
+    except SystemExit:
+        raise
+    except Exception as exc:
+        report_uncaught(exc)
+        raise SystemExit(1) from None

@@ -80,6 +80,8 @@ class PrivateUploadTests(unittest.TestCase):
             api_body = '{"private": true, "visibility": "private"}'
         elif visibility == "public":
             api_body = '{"private": false, "visibility": "public"}'
+        elif visibility == "contradictory":
+            api_body = '{"private": true, "visibility": "public"}'
         elif visibility == "garbage":
             api_body = "not-json"
         else:
@@ -270,7 +272,60 @@ class PrivateUploadTests(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, proc.stderr)
             recorded = log.read_text()
             self.assertIn(f"-R {FISH} release view aisstream-live", recorded)
+            self.assertIn("preflight.txt", recorded)
+            self.assertIn(f"-R {FISH} release upload aisstream-live", recorded)
+            self.assertNotIn("live-", recorded)
+            self.assertNotIn("status.json", recorded)
             self._assert_no_secrets_or_positions(proc)
+
+    def test_contradictory_visibility_fails(self) -> None:
+        with self._tmpdir() as out:
+            status = self._shard_dir(out)
+            bindir, log = self._fake_gh(out, visibility="contradictory")
+            proc = self._run(out, status, self._env(bindir))
+            self.assertNotEqual(proc.returncode, 0)
+            recorded = log.read_text() if log.exists() else ""
+            self.assertNotIn("release upload", recorded)
+            self._assert_no_secrets_or_positions(proc)
+
+            proc = subprocess.run(
+                ["bash", str(ROOT / "scripts" / "upload_live_shards.sh"), "--preflight"],
+                cwd=ROOT,
+                env=self._env(bindir),
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            recorded = log.read_text() if log.exists() else ""
+            self.assertNotIn("preflight.txt", recorded)
+            self._assert_no_secrets_or_positions(proc)
+
+    def test_read_only_token_fails_preflight_before_collection(self) -> None:
+        with self._tmpdir() as out:
+            bindir, log = self._fake_gh(out, upload_fail=True)
+            proc = subprocess.run(
+                ["bash", str(ROOT / "scripts" / "upload_live_shards.sh"), "--preflight"],
+                cwd=ROOT,
+                env=self._env(bindir),
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("preflight write probe failed", proc.stderr)
+            recorded = log.read_text()
+            self.assertIn("release upload", recorded)
+            self.assertIn("preflight.txt", recorded)
+            self._assert_no_secrets_or_positions(proc)
+
+        workflow = (ROOT / ".github" / "workflows" / "aisstream-collect.yml").read_text()
+        preflight_at = workflow.index("- name: Preflight private live release")
+        collect_at = workflow.index("- name: Collect live AIS")
+        start_at = workflow.index("- name: Start background uploader")
+        self.assertLess(preflight_at, start_at)
+        self.assertLess(preflight_at, collect_at)
+        self.assertIn("scripts/upload_live_shards.sh --preflight", workflow)
+        self.assertIn("preflight.txt", (ROOT / "scripts" / "upload_live_shards.sh").read_text())
+        self.assertIn('private is True and vis == "private"', (ROOT / "scripts" / "upload_live_shards.sh").read_text())
 
 
 class WorkflowContractTests(unittest.TestCase):
@@ -393,6 +448,120 @@ class PublicLogTests(unittest.TestCase):
         self.assertNotIn('",".join(sub["FiltersShipMMSI"])', source)
         self.assertIn("safe_error_summary", source)
 
+    def test_forced_bad_cell_does_not_leak_into_output(self) -> None:
+        marker = "BADCELL-33.991177"
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "out"
+            out.mkdir()
+            script = Path(tmp) / "boom.py"
+            script.write_text(
+                "import sys\n"
+                f"sys.path.insert(0, {str(ROOT / 'scripts')!r})\n"
+                "import collect_aisstream as c\n"
+                "c.install_safe_errors()\n"
+                "row = {\n"
+                "    'mmsi': 367621160,\n"
+                f"    'base_date_time': {marker!r},\n"
+                "    'longitude': -118.25,\n"
+                "    'latitude': 33.991177,\n"
+                "    'sog': 8.0,\n"
+                "    'cog': 180.0,\n"
+                "    'heading': 180.0,\n"
+                "    'vessel_name': 'FREEDOM',\n"
+                "    'call_sign': None,\n"
+                "    'vessel_type': None,\n"
+                "    'status': None,\n"
+                "    'length': None,\n"
+                "    'width': None,\n"
+                "    'draft': None,\n"
+                "    'transceiver': None,\n"
+                "    'vessel_name_norm': 'FREEDOM',\n"
+                "    'report_boat_name': 'Freedom',\n"
+                "    'date': '2026-11-12',\n"
+                "    'ais_source': 'aisstream',\n"
+                "}\n"
+                f"c.flush_day_buffers({{'2026-11-12': [row]}}, __import__('pathlib').Path({str(out)!r}), 'leak')\n"
+            )
+            proc = subprocess.run(
+                [sys.executable, str(script)],
+                cwd=ROOT,
+                capture_output=True,
+                text=True,
+            )
+        blob = proc.stdout + proc.stderr
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertNotIn(marker, blob)
+        self.assertNotIn("33.991177", blob)
+        self.assertNotIn("-118.25", blob)
+        self.assertNotIn("Traceback", blob)
+        self.assertRegex(blob, r"uncaught \w+ at [\w./-]+:\d+")
+
+    def test_signal_flush_failure_does_not_leak_cell_values(self) -> None:
+        marker = "SIGLEAK-33.991177"
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "out"
+            out.mkdir()
+            script = Path(tmp) / "sigboom.py"
+            script.write_text(
+                "import signal, sys\n"
+                f"sys.path.insert(0, {str(ROOT / 'scripts')!r})\n"
+                "import collect_aisstream as c\n"
+                "c.install_safe_errors()\n"
+                "row = {\n"
+                "    'mmsi': 367621160,\n"
+                f"    'base_date_time': {marker!r},\n"
+                "    'longitude': -118.25,\n"
+                "    'latitude': 33.991177,\n"
+                "    'date': '2026-11-12',\n"
+                "}\n"
+                "c._session.clear()\n"
+                "c._session.update(\n"
+                "    buffers={'2026-11-12': [row]},\n"
+                f"    out_dir=__import__('pathlib').Path({str(out)!r}),\n"
+                "    shard_id='sigleak',\n"
+                "    in_flush=False,\n"
+                "    last_flush=0,\n"
+                ")\n"
+                "c._stop = False\n"
+                "c._signal_flush_error = None\n"
+                "signal.signal(signal.SIGTERM, c._handle_stop)\n"
+                "signal.raise_signal(signal.SIGTERM)\n"
+                "if c._signal_flush_error is not None:\n"
+                "    raise c._signal_flush_error\n"
+            )
+            proc = subprocess.run(
+                [sys.executable, str(script)],
+                cwd=ROOT,
+                capture_output=True,
+                text=True,
+            )
+        blob = proc.stdout + proc.stderr
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertNotIn(marker, blob)
+        self.assertNotIn("33.991177", blob)
+        self.assertNotIn("Traceback", blob)
+        self.assertRegex(blob, r"uncaught \w+ at [\w./-]+:\d+")
+
+    def test_collector_main_reports_status_write_failure_safely(self) -> None:
+        marker = "STATUSLEAK-33.991177"
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(ROOT / "scripts" / "collect_aisstream.py"),
+                "--status-only",
+                "--status-out",
+                "/proc/does-not-exist/" + marker + "/status.json",
+            ],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+        )
+        blob = proc.stdout + proc.stderr
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertNotIn(marker, blob)
+        self.assertNotIn("Traceback", blob)
+        self.assertRegex(blob, r"uncaught \w+ at [\w./-]+:\d+")
+
     def test_live_position_files_are_gitignored(self) -> None:
         gitignore = (ROOT / ".gitignore").read_text()
         self.assertIn("data/", gitignore)
@@ -401,6 +570,10 @@ class PublicLogTests(unittest.TestCase):
         workflow = (ROOT / ".github" / "workflows" / "aisstream-collect.yml").read_text()
         self.assertNotRegex(workflow, r"(?m)^\s+git add\b")
         self.assertNotIn("upload-artifact", workflow)
+        readme = (ROOT / "README.md").read_text()
+        self.assertIn("FishScraper PR **#117**", readme)
+        self.assertIn("fishscraper-ingest PR **#10**", readme)
+        self.assertIn("Merge this PR last", readme)
 
 
 if __name__ == "__main__":

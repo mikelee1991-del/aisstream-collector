@@ -94,6 +94,15 @@ The SoCal bbox still applies, on the subscription and again before a row is writ
 
 If aisstream ever ignored `FiltersShipMMSI`, a non-fleet ship whose name normalizes onto the accepted list (for example Liberty or Enterprise) could still be recorded. The subscribe list is what keeps the firehose off the socket.
 
+## Merge order
+
+1. Merge FishScraper PR **#117** (readers) first, so ingest can download the private live release.
+2. Add the secrets below.
+3. Merge fishscraper-ingest PR **#10**.
+4. Merge this PR last.
+
+Do not merge this collector change before the readers and secrets are in place. A run that cannot write the private release fails at preflight and does not publish live files on this public repo.
+
 ## One-time setup
 
 1. Add secret **Settings → Secrets and variables → Actions → New repository secret**
@@ -103,7 +112,7 @@ If aisstream ever ignored `FiltersShipMMSI`, a non-fleet ship whose name normali
 3. Enable Actions if prompted.
 4. **Actions → aisstream live collect → Run workflow**, or wait for the next fishing-day cron.
 
-The workflow checks `FISHSCRAPER_RELEASE_WRITE_TOKEN` before it opens the socket. If the secret is missing or cannot reach the private release, the job fails immediately so a long collect is not discarded at upload time.
+The workflow checks `FISHSCRAPER_RELEASE_WRITE_TOKEN` before it opens the socket. Preflight confirms the target repo is private and uploads a fixed `preflight.txt` probe to prove write access. If the secret is missing, read-only, or cannot write the private release, the job fails immediately so a long collect is not discarded at upload time.
 
 ## Sync boat list from FishScraper
 

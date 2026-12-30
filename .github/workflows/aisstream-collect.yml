@@ -134,9 +134,10 @@ jobs:
         run: python -m unittest discover -s tests -v
 
       - name: Preflight private live release
-        # Fail before the socket opens when the upload token is missing or
-        # cannot reach the private release. Hours of collected rows would
-        # otherwise sit on the runner and then be lost.
+        # Fail before the socket opens when the upload token is missing,
+        # the target is not private, or a write probe cannot update the
+        # private release. Hours of collected rows would otherwise sit on
+        # the runner and then be lost.
         if: ${{ steps.key.outputs.present == 'true' && (github.event_name != 'schedule' || steps.window.outputs.action == 'collect') }}
         env:
           GH_TOKEN: ${{ secrets.FISHSCRAPER_RELEASE_WRITE_TOKEN }}

@@ -12,9 +12,24 @@ mkdir -p "$(dirname "$pidfile")"
 
 python3 -c '
 import os, sys
-os.setsid()
-open(sys.argv[1], "w").write(str(os.getpid()))
-os.execv("/bin/bash", ["bash", "-c", sys.argv[2], "bash", sys.argv[3], sys.argv[4]])
+import traceback
+from pathlib import Path
+
+def _fail(exc):
+    extracted = traceback.extract_tb(exc.__traceback__)
+    loc = "unknown:0"
+    if extracted:
+        frame = extracted[-1]
+        loc = f"{Path(frame.filename).name}:{frame.lineno}"
+    print(f"uncaught {type(exc).__name__} at {loc}", file=sys.stderr)
+    raise SystemExit(1)
+
+try:
+    os.setsid()
+    open(sys.argv[1], "w").write(str(os.getpid()))
+    os.execv("/bin/bash", ["bash", "-c", sys.argv[2], "bash", sys.argv[3], sys.argv[4]])
+except Exception as exc:
+    _fail(exc)
 ' "$pidfile" '
 while true; do
   sleep 180

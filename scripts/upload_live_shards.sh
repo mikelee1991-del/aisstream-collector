@@ -19,8 +19,8 @@
 # runs cannot replace each other's release asset. Re-uploading one run
 # replaces that run's asset with the rows accumulated so far.
 # UPLOAD_DRY_RUN=1 prints the asset names and does not call gh.
-# --preflight checks LIVE_REPO, GH_TOKEN, and private-repo reachability
-# without uploading.
+# --preflight checks LIVE_REPO, GH_TOKEN, private visibility, then proves
+# write access by uploading the fixed probe asset preflight.txt.
 set -euo pipefail
 
 LIVE_RELEASE="${LIVE_RELEASE:-aisstream-live}"
@@ -73,7 +73,8 @@ require_gh() {
   fi
 }
 
-# Confirm through the API that LIVE_REPO is private. Public, missing, or
+# Confirm through the API that LIVE_REPO is private. Require private=true
+# AND visibility exactly "private". Public, contradictory, missing, or
 # unreadable visibility all refuse. Do not print the API body.
 require_private_target() {
   require_gh
@@ -82,19 +83,37 @@ require_private_target() {
     refuse "cannot read visibility of LIVE_REPO"
   fi
   if ! visibility=$(printf '%s' "$repo_json" | python3 -c '
-import json, sys
+import sys
+import traceback
+from pathlib import Path
+
+def _fail(exc):
+    extracted = traceback.extract_tb(exc.__traceback__)
+    loc = "unknown:0"
+    if extracted:
+        frame = extracted[-1]
+        loc = f"{Path(frame.filename).name}:{frame.lineno}"
+    print(f"uncaught {type(exc).__name__} at {loc}", file=sys.stderr)
+    raise SystemExit(1)
+
 try:
-    data = json.load(sys.stdin)
-except Exception:
-    raise SystemExit(2)
-private = data.get("private")
-vis = data.get("visibility")
-if private is True or vis == "private":
-    print("private")
-elif private is False or vis == "public":
-    print("public")
-else:
-    print("unknown")
+    import json
+    try:
+        data = json.load(sys.stdin)
+    except Exception:
+        raise SystemExit(2)
+    private = data.get("private")
+    vis = data.get("visibility")
+    if private is True and vis == "private":
+        print("private")
+    elif private is False or vis == "public":
+        print("public")
+    else:
+        print("unknown")
+except SystemExit:
+    raise
+except Exception as exc:
+    _fail(exc)
 '); then
     refuse "cannot read visibility of LIVE_REPO"
   fi
@@ -102,8 +121,38 @@ else:
     refuse "LIVE_REPO is public"
   fi
   if [ "$visibility" != "private" ]; then
-    refuse "cannot read visibility of LIVE_REPO"
+    refuse "LIVE_REPO is not private"
   fi
+}
+
+ensure_live_release() {
+  if ! gh_release release view "$LIVE_RELEASE" >/dev/null 2>&1; then
+    gh_release release create "$LIVE_RELEASE" \
+      --title "aisstream live shards" \
+      --notes "$NOTES"
+  fi
+}
+
+# Harmless write probe. Fixed name so overlapping runs clobber one asset
+# instead of filling the 1,000-asset release cap. Never matches
+# live-*.parquet or status.json. Does not delete any other asset.
+prove_release_write() {
+  local probe_dir probe attempt
+  probe_dir=$(mktemp -d)
+  probe="$probe_dir/preflight.txt"
+  printf 'aisstream-live upload preflight\n' > "$probe"
+  attempt=1
+  while [ "$attempt" -le 4 ]; do
+    if gh_release release upload "$LIVE_RELEASE" "$probe" --clobber >/dev/null 2>&1; then
+      rm -rf "$probe_dir"
+      return 0
+    fi
+    # Overlapping preflights can race on the same --clobber name.
+    sleep 0.3
+    attempt=$((attempt + 1))
+  done
+  rm -rf "$probe_dir"
+  refuse "preflight write probe failed"
 }
 
 gh_release() {
@@ -112,15 +161,8 @@ gh_release() {
 
 if [ "$PREFLIGHT" -eq 1 ]; then
   require_private_target
-  if gh_release release view "$LIVE_RELEASE" >/dev/null 2>&1; then
-    echo "preflight ok"
-    exit 0
-  fi
-  # The release may not exist yet. Reachability still requires that this
-  # token can list releases on the private repo.
-  if ! gh api "repos/${LIVE_REPO}/releases?per_page=1" >/dev/null 2>&1; then
-    refuse "cannot reach private release"
-  fi
+  ensure_live_release
+  prove_release_write
   echo "preflight ok"
   exit 0
 fi
@@ -128,8 +170,36 @@ fi
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
 
-asset_name() {
+safe_python() {
+  local code="$1"
+  shift
   PYTHONPATH="$SCRIPT_DIR" python3 -c '
+import sys
+import traceback
+from pathlib import Path
+
+def _fail(exc):
+    extracted = traceback.extract_tb(exc.__traceback__)
+    loc = "unknown:0"
+    if extracted:
+        frame = extracted[-1]
+        loc = f"{Path(frame.filename).name}:{frame.lineno}"
+    print(f"uncaught {type(exc).__name__} at {loc}", file=sys.stderr)
+    raise SystemExit(1)
+
+code = sys.argv[1]
+sys.argv = [sys.argv[0]] + sys.argv[2:]
+try:
+    exec(code, {"__name__": "__main__"})
+except SystemExit:
+    raise
+except Exception as exc:
+    _fail(exc)
+' "$code" "$@"
+}
+
+asset_name() {
+  safe_python '
 import os, sys
 import collect_aisstream as c
 print(c.release_asset_name(sys.argv[1], os.environ.get("GITHUB_RUN_ID")))
@@ -137,7 +207,7 @@ print(c.release_asset_name(sys.argv[1], os.environ.get("GITHUB_RUN_ID")))
 }
 
 complete_parquet() {
-  PYTHONPATH="$SCRIPT_DIR" python3 -c '
+  safe_python '
 import sys
 import collect_aisstream as c
 sys.exit(0 if c.file_is_complete_parquet(sys.argv[1]) else 1)
@@ -146,11 +216,7 @@ sys.exit(0 if c.file_is_complete_parquet(sys.argv[1]) else 1)
 
 if [ -z "$DRY" ]; then
   require_private_target
-  if ! gh_release release view "$LIVE_RELEASE" >/dev/null 2>&1; then
-    gh_release release create "$LIVE_RELEASE" \
-      --title "aisstream live shards" \
-      --notes "$NOTES"
-  fi
+  ensure_live_release
 fi
 
 shopt -s nullglob
@@ -183,7 +249,7 @@ done
 if [ -f "$STATUS_SRC" ]; then
   status_copy="$WORK/status.json"
   cp "$STATUS_SRC" "$status_copy"
-  if ! python3 -c 'import json,sys; json.load(open(sys.argv[1]))' "$status_copy"; then
+  if ! safe_python 'import json,sys; json.load(open(sys.argv[1]))' "$status_copy"; then
     echo "skip partial status.json" >&2
   elif [ -n "$DRY" ]; then
     echo "dry-run status.json"
