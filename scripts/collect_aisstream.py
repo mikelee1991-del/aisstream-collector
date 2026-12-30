@@ -110,8 +110,7 @@ class FleetFilter:
             formatted.append(text)
         if skipped:
             print(
-                f"[warn] skipping {len(skipped)} MMSI(s) that are not 9 digits: "
-                f"{skipped[:10]}",
+                f"[warn] skipping {len(skipped)} MMSI(s) that are not 9 digits",
                 flush=True,
             )
         if len(formatted) > AISSTREAM_MAX_MMSI_FILTERS:
@@ -235,7 +234,10 @@ def _handle_stop(signum, frame):  # noqa: ARG001
     try:
         _flush_session(force=True)
     except Exception as exc:
-        print(f"[warn] flush on signal {signum} failed: {exc}", flush=True)
+        print(
+            f"[warn] flush on signal {signum} failed: {type(exc).__name__}",
+            flush=True,
+        )
 
 
 def _flush_session(force: bool = False) -> int:
@@ -261,6 +263,26 @@ def _flush_session(force: bool = False) -> int:
 def is_rate_limit_error(exc: BaseException) -> bool:
     text = str(exc).lower()
     return "429" in text or "rate limit" in text or "too many" in text
+
+
+def safe_error_summary(exc: BaseException | str | None) -> str:
+    """Public log line for a provider or websocket failure.
+
+    Exception text and provider payloads can contain request URLs, API
+    keys, MMSIs, or coordinates. Logs keep the error class, plus a rate
+    limit flag when that is what the retry loop needs.
+    """
+    if exc is None:
+        return "error"
+    if isinstance(exc, BaseException):
+        label = type(exc).__name__
+        rate_limited = is_rate_limit_error(exc)
+    else:
+        label = "provider_error"
+        rate_limited = is_rate_limit_error(Exception(str(exc)))
+    if rate_limited:
+        return f"{label} (rate limit)"
+    return label
 
 
 def reconnect_delay(attempt: int, rate_limited: bool) -> float:
@@ -536,10 +558,11 @@ def file_is_complete_parquet(path: str | Path) -> bool:
 
 
 def write_status(path: Path, **fields) -> dict:
-    """Write docs/data/aisstream_status.json (safe to commit; no secrets).
+    """Write docs/data/aisstream_status.json (no secrets, positions, or keys).
 
     The file is replaced atomically so a concurrent uploader copies either
-    the previous complete JSON or the new one.
+    the previous complete JSON or the new one. The workflow uploads this
+    file to the private live release; it is not committed.
     """
     host = os.environ.get("AISSTREAM_HOST")
     if not host:
@@ -558,6 +581,22 @@ def write_status(path: Path, **fields) -> dict:
     if repo and run_id:
         payload["github_run_url"] = f"{server}/{repo}/actions/runs/{run_id}"
     payload.update(fields)
+    for banned in (
+        "latitude",
+        "longitude",
+        "lat",
+        "lon",
+        "mmsi",
+        "positions",
+        "rows",
+        "api_key",
+        "APIKey",
+        "token",
+        "GH_TOKEN",
+        "GITHUB_TOKEN",
+        "AISSTREAM_API_KEY",
+    ):
+        payload.pop(banned, None)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
     tmp.write_text(json.dumps(payload, indent=2) + "\n")
@@ -636,14 +675,12 @@ def collect(
     print(
         "Connecting aisstream vessels-of-interest only "
         f"FiltersShipMMSI={n_mmsi} "
-        f"bbox lat[{AIS_BBOX['min_lat']},{AIS_BBOX['max_lat']}] "
-        f"lon[{AIS_BBOX['min_lon']},{AIS_BBOX['max_lon']}] "
         f"{'forever' if forever else f'for {hours}h'}…",
         flush=True,
     )
     print(
-        "FiltersShipMMSI=" + ",".join(sub["FiltersShipMMSI"])
-        + f" shard={shard} flush_every={flush_every} flush_seconds={flush_seconds}",
+        f"subscribe_mmsis={n_mmsi} shard={shard} "
+        f"flush_every={flush_every} flush_seconds={flush_seconds}",
         flush=True,
     )
 
@@ -705,7 +742,10 @@ def collect(
                         continue
                     if msg.get("error") or msg.get("Error"):
                         err = msg.get("error") or msg.get("Error")
-                        print("aisstream error:", msg, flush=True)
+                        print(
+                            f"aisstream error: {safe_error_summary(str(err))}",
+                            flush=True,
+                        )
                         if is_rate_limit_error(Exception(str(err))):
                             saw_rate_limit = True
                             rate_limited_hits += 1
@@ -734,7 +774,8 @@ def collect(
                 rate_limited_hits += 1
             delay = reconnect_delay(reconnect_attempt, rate_limited)
             print(
-                f"[warn] websocket error: {exc}; reconnecting in {delay:.0f}s"
+                f"[warn] websocket error: {safe_error_summary(exc)}; "
+                f"reconnecting in {delay:.0f}s"
                 f"{' (rate limit)' if rate_limited else ''}",
                 flush=True,
             )
@@ -825,7 +866,6 @@ def diagnose(
         deadline = started + seconds_per_probe
         total = 0
         by_type: dict[str, int] = defaultdict(int)
-        sample_keys: list[str] = []
         rate_limited = False
         error_text = None
         print(
@@ -850,11 +890,14 @@ def diagnose(
                         continue
                     if msg.get("error") or msg.get("Error"):
                         err = str(msg.get("error") or msg.get("Error"))
-                        error_text = err
+                        error_text = safe_error_summary(err)
                         if is_rate_limit_error(Exception(err)):
                             rate_limited = True
                             any_rate_limit = True
-                        print(f"  aisstream error: {msg}", flush=True)
+                        print(
+                            f"  aisstream error: {safe_error_summary(err)}",
+                            flush=True,
+                        )
                         break
                     mtype = (
                         msg.get("MessageType")
@@ -862,26 +905,20 @@ def diagnose(
                         or "<unknown>"
                     )
                     by_type[str(mtype)] += 1
-                    if len(sample_keys) < 5:
-                        meta = msg.get("MetaData") or {}
-                        sample_keys.append(
-                            f"{mtype}:{meta.get('MMSI') or meta.get('Mmsi')}:{meta.get('ShipName') or ''}"
-                        )
                     if total in (1, 10, 50, 100) or total % 200 == 0:
                         print(f"  progress {probe['name']} messages={total}", flush=True)
         except Exception as exc:
-            error_text = str(exc)
+            error_text = safe_error_summary(exc)
             if is_rate_limit_error(exc):
                 rate_limited = True
                 any_rate_limit = True
-            print(f"  [warn] {probe['name']}: {exc}", flush=True)
+            print(f"  [warn] {probe['name']}: {safe_error_summary(exc)}", flush=True)
         elapsed = round(time.time() - started, 1)
         row = {
             "name": probe["name"],
             "messages": total,
             "elapsed_sec": elapsed,
             "by_type": dict(sorted(by_type.items(), key=lambda kv: (-kv[1], kv[0]))),
-            "sample": sample_keys,
             "rate_limited": rate_limited,
             "error": error_text,
         }

@@ -172,6 +172,7 @@ class FlushTests(unittest.TestCase):
             status.write_text("{}\n")
             env = os.environ.copy()
             env["UPLOAD_DRY_RUN"] = "1"
+            env["LIVE_REPO"] = "mikelee1991-del/FishScraper"
             env.pop("GITHUB_RUN_ID", None)
             proc = subprocess.run(
                 ["bash", str(ROOT / "scripts" / "upload_live_shards.sh"), str(out), str(status)],
@@ -206,17 +207,25 @@ class FlushTests(unittest.TestCase):
             env = os.environ.copy()
             env.pop("GITHUB_RUN_ID", None)
             env.pop("UPLOAD_DRY_RUN", None)
+            env["LIVE_REPO"] = "mikelee1991-del/FishScraper"
+            env["GH_TOKEN"] = "test-upload-token"
+            env.pop("GITHUB_TOKEN", None)
             log = out / "gh.log"
             bindir = out / "bin"
             bindir.mkdir()
             fake_gh = bindir / "gh"
             fake_gh.write_text(
                 "#!/bin/bash\n"
-                f'printf "%s\\n" "$*" >> "{log}"\n'
+                f'{{ printf "CMD"; for arg in "$@"; do printf " %s" "$arg"; done; printf "\\n"; }} >> "{log}"\n'
+                'if [ "$1" = "-R" ]; then shift 2; fi\n'
+                'if [ "$1" = "api" ]; then\n'
+                '  printf "%s\\n" "{\\"private\\": true, \\"visibility\\": \\"private\\"}"\n'
+                "  exit 0\n"
+                "fi\n"
                 'if [ "$1" = "release" ] && [ "$2" = "view" ]; then exit 0; fi\n'
                 'if [ "$1" = "release" ] && [ "$2" = "upload" ]; then\n'
-                '  printf "file=%s\\n" "$4" >> "{log}"\n'
-                '  printf "head=%s\\n" "$(dd if="$4" bs=1 count=4 2>/dev/null || true)" >> "{log}"\n'
+                f'  printf "file=%s\\n" "$4" >> "{log}"\n'
+                f'  printf "head=%s\\n" "$(dd if="$4" bs=1 count=4 2>/dev/null || true)" >> "{log}"\n'
                 "  exit 0\n"
                 "fi\n"
                 "exit 0\n"

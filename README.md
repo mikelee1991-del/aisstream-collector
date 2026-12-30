@@ -9,8 +9,10 @@ FishScraper stays **private**. This repo is **public** so the `aisstream.io` web
 1. Opens **one** aisstream websocket, subscribed to the SoCal bbox **and** `FiltersShipMMSI` for vessels of interest (not every ship in the box).
 2. Records a position only when that MMSI is on the allowlist, or the normalized AIS name is on the FishScraper accepted-name list.
 3. Writes one parquet shard per UTC day per run (`ais_YYYY-MM-DD_<run-id>.parquet`). Rows are flushed on the first kept position, then every 20 kept positions or 120 seconds, and again on SIGTERM/SIGINT. A cancelled or timed-out run does not wait for a 200-message batch.
-4. Uploads them to Release tag `aisstream-live`. The release asset name is still `live-<run-id>-ais_YYYY-MM-DD.parquet` (plus `status.json`). The run id in the name is what keeps two overlapping runs from replacing each other's shard. Re-uploading the same run replaces that one asset with every row collected so far.
+4. Uploads them to Release tag `aisstream-live` on the **private** repo [mikelee1991-del/FishScraper](https://github.com/mikelee1991-del/FishScraper). The release asset name is still `live-<run-id>-ais_YYYY-MM-DD.parquet` (plus `status.json`). The run id in the name is what keeps two overlapping runs from replacing each other's shard. Re-uploading the same run replaces that one asset with every row collected so far. Live position files are no longer published on this public repo.
 5. Private FishScraper `aisstream-ingest` / `ais-watch` download and merge those shards into the map. Ingest only keeps a file whose name ends in `ais_YYYY-MM-DD.parquet`.
+
+Older `live-*.parquet` and `status.json` assets that were already published on this repo's public `aisstream-live` release stay there as history. New runs do not upload to that public release, and this collector does not delete or edit it.
 
 ## Schedule and Actions minutes
 
@@ -56,7 +58,7 @@ The collector now writes the shard before that happens:
 
 - the first kept row is flushed immediately, then every **20** kept rows or **120 seconds**, whichever comes first
 - SIGTERM and SIGINT flush whatever is still buffered on the way out
-- a background upload every 3 minutes pushes the shard to `aisstream-live` while the run is still going. It runs in its own session, and the `always()` step kills that session before it uploads, so the two calls do not share one copy path
+- a background upload every 3 minutes pushes the shard to the private FishScraper `aisstream-live` release while the run is still going. It runs in its own session, and the `always()` step kills that session before it uploads, so the two calls do not share one copy path
 - each upload copies into a private temp directory and skips a file that is not a complete parquet
 - the workflow upload step runs with `if: always()` (`always()` is already true when the job is cancelled) so a handoff, a timeout, or a failure still publishes the shard
 
@@ -97,8 +99,11 @@ If aisstream ever ignored `FiltersShipMMSI`, a non-fleet ship whose name normali
 1. Add secret **Settings → Secrets and variables → Actions → New repository secret**
    - Name: `AISSTREAM_API_KEY`
    - Value: key from [aisstream.io](https://aisstream.io/) → API Keys (same key FishScraper used)
-2. Enable Actions if prompted.
-3. **Actions → aisstream live collect → Run workflow**, or wait for the next fishing-day cron.
+2. Create a fine-grained personal access token limited to the **FishScraper** repository only, with repository permission **Contents: Read and write**. GitHub has no release-only permission, so this token can also push to that repo. Save it as Actions secret `FISHSCRAPER_RELEASE_WRITE_TOKEN` in this repo. The collect workflow uses that secret to upload live shards; it does not use `GITHUB_TOKEN` for the upload.
+3. Enable Actions if prompted.
+4. **Actions → aisstream live collect → Run workflow**, or wait for the next fishing-day cron.
+
+The workflow checks `FISHSCRAPER_RELEASE_WRITE_TOKEN` before it opens the socket. If the secret is missing or cannot reach the private release, the job fails immediately so a long collect is not discarded at upload time.
 
 ## Sync boat list from FishScraper
 
@@ -122,6 +127,7 @@ To track a boat that is name-only today, add its 9-digit MMSI to `mmsi_allowlist
 
 ## Architecture
 
-- Live aisstream websocket collect and Release `aisstream-live`: this repo.
+- Live aisstream websocket collect: this public repo. Code and Actions logs stay public.
+- Live Release `aisstream-live` (`live-*.parquet` and `status.json`): private [FishScraper](https://github.com/mikelee1991-del/FishScraper). Files already on this repo's public `aisstream-live` release remain as history.
 - Cadastre extract, dock fish-report scrape, and Releases `ais-daily-archive` / `fish-reports-latest`: [fishscraper-ingest](https://github.com/mikelee1991-del/fishscraper-ingest).
-- Map rebuild and the Cloudflare Worker: private FishScraper, which consumes both public repos.
+- Map rebuild and the Cloudflare Worker: private FishScraper, which consumes the live shards and both public ingest repos.
